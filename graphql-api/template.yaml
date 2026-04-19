@@ -1,0 +1,371 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: "Week 8 - GraphQL API with AppSync, multiple data sources"
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+
+Resources:
+  # ============================================================
+  # DynamoDB Table
+  # ============================================================
+  TasksTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub week8-graphql-tasks-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: taskId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: taskId
+          KeyType: HASH
+
+  # ============================================================
+  # AppSync GraphQL API
+  # ============================================================
+  TasksGraphQLApi:
+    Type: AWS::AppSync::GraphQLApi
+    Properties:
+      Name: !Sub week8-tasks-graphql-${Environment}
+      AuthenticationType: API_KEY
+      XrayEnabled: true
+
+  TasksApiKey:
+    Type: AWS::AppSync::ApiKey
+    Properties:
+      ApiId: !GetAtt TasksGraphQLApi.ApiId
+      #Expires: 1807084800  # ~2027-04-07
+
+  TasksSchema:
+    Type: AWS::AppSync::GraphQLSchema
+    Properties:
+      ApiId: !GetAtt TasksGraphQLApi.ApiId
+      DefinitionS3Location: ./schema.graphql
+
+  # ============================================================
+  # Data Source 1: DynamoDB
+  # ============================================================
+  DynamoDBDataSource:
+    Type: AWS::AppSync::DataSource
+    Properties:
+      ApiId: !GetAtt TasksGraphQLApi.ApiId
+      Name: TasksDynamoDB
+      Type: AMAZON_DYNAMODB
+      DynamoDBConfig:
+        TableName: !Ref TasksTable
+        AwsRegion: !Ref AWS::Region
+      ServiceRoleArn: !GetAtt AppSyncDynamoDBRole.Arn
+
+  # ============================================================
+  # Data Source 2: HTTP (external joke API)
+  # ============================================================
+  HttpDataSource:
+    Type: AWS::AppSync::DataSource
+    Properties:
+      ApiId: !GetAtt TasksGraphQLApi.ApiId
+      Name: JokeHttpApi
+      Type: HTTP
+      HttpConfig:
+        Endpoint: https://official-joke-api.appspot.com
+
+  # ============================================================
+  # Data Source 3: Lambda
+  # ============================================================
+  LambdaDataSource:
+    Type: AWS::AppSync::DataSource
+    Properties:
+      ApiId: !GetAtt TasksGraphQLApi.ApiId
+      Name: TaskLambda
+      Type: AWS_LAMBDA
+      LambdaConfig:
+        LambdaFunctionArn: !GetAtt TaskResolverFunction.Arn
+      ServiceRoleArn: !GetAtt AppSyncLambdaRole.Arn
+
+  # ============================================================
+  # Resolvers - DynamoDB (getTask, listTasks, deleteTask)
+  # ============================================================
+  GetTaskResolver:
+    Type: AWS::AppSync::Resolver
+    DependsOn: TasksSchema
+    Properties:
+      ApiId: !GetAtt TasksGraphQLApi.ApiId
+      TypeName: Query
+      FieldName: getTask
+      DataSourceName: !GetAtt DynamoDBDataSource.Name
+      Runtime:
+        Name: APPSYNC_JS
+        RuntimeVersion: 1.0.0
+      Code: |
+        import { util } from '@aws-appsync/utils';
+        export function request(ctx) {
+          return {
+            operation: 'GetItem',
+            key: util.dynamodb.toMapValues({ taskId: ctx.args.taskId }),
+          };
+        }
+        export function response(ctx) {
+          return ctx.result;
+        }
+
+  ListTasksResolver:
+    Type: AWS::AppSync::Resolver
+    DependsOn: TasksSchema
+    Properties:
+      ApiId: !GetAtt TasksGraphQLApi.ApiId
+      TypeName: Query
+      FieldName: listTasks
+      DataSourceName: !GetAtt DynamoDBDataSource.Name
+      Runtime:
+        Name: APPSYNC_JS
+        RuntimeVersion: 1.0.0
+      Code: |
+        import { util } from '@aws-appsync/utils';
+        export function request(ctx) {
+          const filter = ctx.args.status
+            ? { expression: '#s = :status', expressionNames: { '#s': 'status' }, expressionValues: util.dynamodb.toMapValues({ ':status': ctx.args.status }) }
+            : undefined;
+          return {
+            operation: 'Scan',
+            limit: ctx.args.limit || 50,
+            filter,
+          };
+        }
+        export function response(ctx) {
+          return ctx.result.items;
+        }
+
+  DeleteTaskResolver:
+    Type: AWS::AppSync::Resolver
+    DependsOn: TasksSchema
+    Properties:
+      ApiId: !GetAtt TasksGraphQLApi.ApiId
+      TypeName: Mutation
+      FieldName: deleteTask
+      DataSourceName: !GetAtt DynamoDBDataSource.Name
+      Runtime:
+        Name: APPSYNC_JS
+        RuntimeVersion: 1.0.0
+      Code: |
+        import { util } from '@aws-appsync/utils';
+        export function request(ctx) {
+          return {
+            operation: 'DeleteItem',
+            key: util.dynamodb.toMapValues({ taskId: ctx.args.taskId }),
+          };
+        }
+        export function response(ctx) {
+          return ctx.result;
+        }
+
+  # ============================================================
+  # Resolvers - HTTP (getRandomJoke)
+  # ============================================================
+  GetRandomJokeResolver:
+    Type: AWS::AppSync::Resolver
+    DependsOn: TasksSchema
+    Properties:
+      ApiId: !GetAtt TasksGraphQLApi.ApiId
+      TypeName: Query
+      FieldName: getRandomJoke
+      DataSourceName: !GetAtt HttpDataSource.Name
+      Runtime:
+        Name: APPSYNC_JS
+        RuntimeVersion: 1.0.0
+      Code: |
+        export function request(ctx) {
+          return {
+            method: 'GET',
+            resourcePath: '/random_joke',
+          };
+        }
+        export function response(ctx) {
+          const body = JSON.parse(ctx.result.body);
+          return { setup: body.setup, punchline: body.punchline };
+        }
+
+  # ============================================================
+  # Resolvers - Lambda (createTask, updateTask)
+  # ============================================================
+  CreateTaskResolver:
+    Type: AWS::AppSync::Resolver
+    DependsOn: TasksSchema
+    Properties:
+      ApiId: !GetAtt TasksGraphQLApi.ApiId
+      TypeName: Mutation
+      FieldName: createTask
+      DataSourceName: !GetAtt LambdaDataSource.Name
+      Runtime:
+        Name: APPSYNC_JS
+        RuntimeVersion: 1.0.0
+      Code: |
+        export function request(ctx) {
+          return {
+            operation: 'Invoke',
+            payload: { field: 'createTask', arguments: ctx.args },
+          };
+        }
+        export function response(ctx) {
+          return JSON.parse(ctx.result);
+        }
+
+  UpdateTaskResolver:
+    Type: AWS::AppSync::Resolver
+    DependsOn: TasksSchema
+    Properties:
+      ApiId: !GetAtt TasksGraphQLApi.ApiId
+      TypeName: Mutation
+      FieldName: updateTask
+      DataSourceName: !GetAtt LambdaDataSource.Name
+      Runtime:
+        Name: APPSYNC_JS
+        RuntimeVersion: 1.0.0
+      Code: |
+        export function request(ctx) {
+          return {
+            operation: 'Invoke',
+            payload: { field: 'updateTask', arguments: ctx.args },
+          };
+        }
+        export function response(ctx) {
+          return JSON.parse(ctx.result);
+        }
+
+  # ============================================================
+  # Subscription Resolvers
+  # ============================================================
+  OnCreateTaskResolver:
+    Type: AWS::AppSync::Resolver
+    DependsOn: TasksSchema
+    Properties:
+      ApiId: !GetAtt TasksGraphQLApi.ApiId
+      TypeName: Subscription
+      FieldName: onCreateTask
+      DataSourceName: !GetAtt DynamoDBDataSource.Name
+      Runtime:
+        Name: APPSYNC_JS
+        RuntimeVersion: 1.0.0
+      Code: |
+        export function request(ctx) {
+          return { payload: null };
+        }
+        export function response(ctx) {
+          return ctx.result;
+        }
+
+  OnUpdateTaskResolver:
+    Type: AWS::AppSync::Resolver
+    DependsOn: TasksSchema
+    Properties:
+      ApiId: !GetAtt TasksGraphQLApi.ApiId
+      TypeName: Subscription
+      FieldName: onUpdateTask
+      DataSourceName: !GetAtt DynamoDBDataSource.Name
+      Runtime:
+        Name: APPSYNC_JS
+        RuntimeVersion: 1.0.0
+      Code: |
+        export function request(ctx) {
+          return { payload: null };
+        }
+        export function response(ctx) {
+          return ctx.result;
+        }
+
+  OnDeleteTaskResolver:
+    Type: AWS::AppSync::Resolver
+    DependsOn: TasksSchema
+    Properties:
+      ApiId: !GetAtt TasksGraphQLApi.ApiId
+      TypeName: Subscription
+      FieldName: onDeleteTask
+      DataSourceName: !GetAtt DynamoDBDataSource.Name
+      Runtime:
+        Name: APPSYNC_JS
+        RuntimeVersion: 1.0.0
+      Code: |
+        export function request(ctx) {
+          return { payload: null };
+        }
+        export function response(ctx) {
+          return ctx.result;
+        }
+
+  # ============================================================
+  # Lambda Function (for createTask, updateTask mutations)
+  # ============================================================
+  TaskResolverFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub week8-graphql-resolver-${Environment}
+      Handler: index.handler
+      Runtime: nodejs20.x
+      CodeUri: functions/resolver/
+      MemorySize: 256
+      Timeout: 15
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref TasksTable
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TasksTable
+
+  # ============================================================
+  # IAM Roles
+  # ============================================================
+  AppSyncDynamoDBRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: appsync.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Scan
+                  - dynamodb:Query
+                Resource: !GetAtt TasksTable.Arn
+
+  AppSyncLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: appsync.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LambdaInvoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt TaskResolverFunction.Arn
+
+Outputs:
+  GraphQLEndpoint:
+    Description: AppSync GraphQL endpoint
+    Value: !GetAtt TasksGraphQLApi.GraphQLUrl
+  GraphQLApiId:
+    Description: AppSync API ID
+    Value: !GetAtt TasksGraphQLApi.ApiId
+  GraphQLApiKey:
+    Description: AppSync API Key
+    Value: !GetAtt TasksApiKey.ApiKey

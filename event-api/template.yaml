@@ -1,0 +1,46 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: "Week 8 Bonus - AppSync Event API for pub/sub"
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+
+Resources:
+  TaskEventApi:
+    Type: AWS::AppSync::Api
+    Properties:
+      Name: !Sub week8-task-events-${Environment}
+      EventConfig:
+        AuthProviders:
+          - AuthType: API_KEY
+        ConnectionAuthModes:
+          - AuthType: API_KEY
+        DefaultPublishAuthModes:
+          - AuthType: API_KEY
+        DefaultSubscribeAuthModes:
+          - AuthType: API_KEY
+
+  TaskEventApiKey:
+    Type: AWS::AppSync::ApiKey
+    Properties:
+      ApiId: !GetAtt TaskEventApi.ApiId
+      #Expires: 1807084800
+
+  TaskChannelNamespace:
+    Type: AWS::AppSync::ChannelNamespace
+    Properties:
+      ApiId: !GetAtt TaskEventApi.ApiId
+      Name: tasks
+
+Outputs:
+  EventApiEndpoint:
+    Description: AppSync Event API HTTP endpoint
+    Value: !GetAtt TaskEventApi.Dns.Http
+  EventApiRealtimeEndpoint:
+    Description: AppSync Event API Realtime endpoint
+    Value: !GetAtt TaskEventApi.Dns.Realtime
+  EventApiKey:
+    Description: Event API Key
+    Value: !GetAtt TaskEventApiKey.ApiKey

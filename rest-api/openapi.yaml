@@ -1,0 +1,250 @@
+openapi: "3.0.1"
+info:
+  title: "Week8 Tasks REST API"
+  description: "REST API demonstrating API Gateway features - OpenAPI, direct integrations, mapping templates"
+  version: "1.0.0"
+
+paths:
+  /tasks:
+    post:
+      summary: Create a task (Lambda integration)
+      operationId: createTask
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTaskRequest'
+      responses:
+        '201':
+          description: Task created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+      x-amazon-apigateway-integration:
+        type: aws_proxy
+        httpMethod: POST
+        uri:
+          Fn::Sub: "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${TaskHandlerFunction.Arn}/invocations"
+
+    get:
+      summary: List tasks (Lambda integration)
+      operationId: listTasks
+      responses:
+        '200':
+          description: List of tasks
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Task'
+      x-amazon-apigateway-integration:
+        type: aws_proxy
+        httpMethod: POST
+        uri:
+          Fn::Sub: "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${TaskHandlerFunction.Arn}/invocations"
+
+  /tasks/{taskId}:
+    get:
+      summary: Get a task by ID (Direct DynamoDB integration)
+      operationId: getTask
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Task details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        '404':
+          description: Task not found
+      x-amazon-apigateway-integration:
+        type: aws
+        httpMethod: POST
+        uri:
+          Fn::Sub: "arn:aws:apigateway:${AWS::Region}:dynamodb:action/GetItem"
+        credentials:
+          Fn::GetAtt: [ApiGatewayDynamoDBRole, Arn]
+        requestTemplates:
+          application/json:
+            Fn::Sub: |
+              {
+                "TableName": "${TasksTable}",
+                "Key": {
+                  "taskId": { "S": "$input.params('taskId')" }
+                }
+              }
+        responses:
+          default:
+            statusCode: "200"
+            responseTemplates:
+              application/json: |
+                #set($item = $input.path('$.Item'))
+                #if($item == "" || $item == {})
+                  #set($context.responseOverride.status = 404)
+                  {"error": "Task not found"}
+                #else
+                  {
+                    "taskId": "$item.taskId.S",
+                    "title": "$item.title.S",
+                    "description": "$item.description.S",
+                    "status": "$item.status.S",
+                    "createdAt": "$item.createdAt.S"
+                  }
+                #end
+        passthroughBehavior: "when_no_templates"
+
+    delete:
+      summary: Delete a task (Direct DynamoDB integration)
+      operationId: deleteTask
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Task deleted
+      x-amazon-apigateway-integration:
+        type: aws
+        httpMethod: POST
+        uri:
+          Fn::Sub: "arn:aws:apigateway:${AWS::Region}:dynamodb:action/DeleteItem"
+        credentials:
+          Fn::GetAtt: [ApiGatewayDynamoDBRole, Arn]
+        requestTemplates:
+          application/json:
+            Fn::Sub: |
+              {
+                "TableName": "${TasksTable}",
+                "Key": {
+                  "taskId": { "S": "$input.params('taskId')" }
+                }
+              }
+        responses:
+          default:
+            statusCode: "200"
+            responseTemplates:
+              application/json: '{"message": "Task deleted"}'
+        passthroughBehavior: "when_no_templates"
+
+  /events:
+    post:
+      summary: Send event (Direct EventBridge integration)
+      operationId: sendEvent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EventRequest'
+      responses:
+        '200':
+          description: Event sent to EventBridge
+      x-amazon-apigateway-integration:
+        type: aws
+        httpMethod: POST
+        uri:
+          Fn::Sub: "arn:aws:apigateway:${AWS::Region}:events:action/PutEvents"
+        credentials:
+          Fn::GetAtt: [ApiGatewayEventBridgeRole, Arn]
+        requestTemplates:
+          application/json:
+            Fn::Sub: |
+              #set($body = $input.path('$'))
+              {
+                "Entries": [
+                  {
+                    "Source": "week8.tasks",
+                    "DetailType": "$body.eventType",
+                    "Detail": "$util.escapeJavaScript($input.json('$.detail'))",
+                    "EventBusName": "${TaskEventBus}"
+                  }
+                ]
+              }
+        responses:
+          default:
+            statusCode: "200"
+            responseTemplates:
+              application/json: '{"message": "Event sent to EventBridge"}'
+        passthroughBehavior: "when_no_templates"
+
+  /messages:
+    post:
+      summary: Send message (Direct SQS integration)
+      operationId: sendMessage
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MessageRequest'
+      responses:
+        '200':
+          description: Message sent to SQS
+      x-amazon-apigateway-integration:
+        type: aws
+        httpMethod: POST
+        uri:
+          Fn::Sub: "arn:aws:apigateway:${AWS::Region}:sqs:path/${AWS::AccountId}/${TaskQueue.QueueName}"
+        credentials:
+          Fn::GetAtt: [ApiGatewaySQSRole, Arn]
+        requestParameters:
+          integration.request.header.Content-Type: "'application/x-www-form-urlencoded'"
+        requestTemplates:
+          application/json: "Action=SendMessage&MessageBody=$input.body"
+        responses:
+          default:
+            statusCode: "200"
+            responseTemplates:
+              application/json: '{"message": "Message sent to SQS"}'
+        passthroughBehavior: "when_no_templates"
+
+components:
+  schemas:
+    CreateTaskRequest:
+      type: object
+      required: [title]
+      properties:
+        title:
+          type: string
+        description:
+          type: string
+
+    Task:
+      type: object
+      properties:
+        taskId:
+          type: string
+        title:
+          type: string
+        description:
+          type: string
+        status:
+          type: string
+        createdAt:
+          type: string
+
+    EventRequest:
+      type: object
+      required: [eventType, detail]
+      properties:
+        eventType:
+          type: string
+        detail:
+          type: object
+
+    MessageRequest:
+      type: object
+      required: [message]
+      properties:
+        message:
+          type: string

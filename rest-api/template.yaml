@@ -1,0 +1,156 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: "Week 8 - REST API with OpenAPI, Direct Integrations, Mapping Templates"
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+
+Resources:
+  # ============================================================
+  # API Gateway (OpenAPI defined)
+  # ============================================================
+  TasksApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub week8-tasks-rest-${Environment}
+      StageName: Prod
+      DefinitionBody:
+        Fn::Transform:
+          Name: AWS::Include
+          Parameters:
+            Location: ./openapi.yaml
+
+  # ============================================================
+  # DynamoDB Table
+  # ============================================================
+  TasksTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub week8-tasks-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: taskId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: taskId
+          KeyType: HASH
+
+  # ============================================================
+  # Lambda Function (for POST /tasks and GET /tasks)
+  # ============================================================
+  TaskHandlerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub week8-task-handler-${Environment}
+      Handler: index.handler
+      Runtime: nodejs20.x
+      CodeUri: functions/task-handler/
+      MemorySize: 256
+      Timeout: 15
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref TasksTable
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TasksTable
+      Events:
+        CreateTask:
+          Type: Api
+          Properties:
+            RestApiId: !Ref TasksApi
+            Path: /tasks
+            Method: post
+        ListTasks:
+          Type: Api
+          Properties:
+            RestApiId: !Ref TasksApi
+            Path: /tasks
+            Method: get
+
+  # ============================================================
+  # EventBridge (for direct integration demo)
+  # ============================================================
+  TaskEventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub week8-tasks-${Environment}
+
+  # ============================================================
+  # SQS Queue (for direct integration demo)
+  # ============================================================
+  TaskQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub week8-task-queue-${Environment}
+
+  # ============================================================
+  # IAM Roles for Direct Integrations
+  # ============================================================
+  ApiGatewayDynamoDBRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:DeleteItem
+                Resource: !GetAtt TasksTable.Arn
+
+  ApiGatewayEventBridgeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: EventBridgeAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: events:PutEvents
+                Resource: !GetAtt TaskEventBus.Arn
+
+  ApiGatewaySQSRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SQSAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt TaskQueue.Arn
+
+Outputs:
+  ApiEndpoint:
+    Description: REST API endpoint
+    Value: !Sub https://${TasksApi}.execute-api.${AWS::Region}.amazonaws.com/Prod
+  TasksTableName:
+    Description: DynamoDB table name
+    Value: !Ref TasksTable

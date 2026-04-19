@@ -1,0 +1,59 @@
+type Task {
+  taskId: ID!
+  title: String!
+  description: String
+  status: TaskStatus!
+  priority: Int
+  createdAt: AWSDateTime!
+  updatedAt: AWSDateTime
+}
+
+enum TaskStatus {
+  PENDING
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+input CreateTaskInput {
+  title: String!
+  description: String
+  priority: Int
+}
+
+input UpdateTaskInput {
+  taskId: ID!
+  title: String
+  description: String
+  status: TaskStatus
+  priority: Int
+}
+
+type RandomJoke {
+  setup: String
+  punchline: String
+}
+
+type Query {
+  getTask(taskId: ID!): Task
+  listTasks(status: TaskStatus, limit: Int): [Task]
+  getRandomJoke: RandomJoke
+}
+
+type Mutation {
+  createTask(input: CreateTaskInput!): Task
+  updateTask(input: UpdateTaskInput!): Task
+  deleteTask(taskId: ID!): Task
+}
+
+type Subscription {
+  onCreateTask: Task @aws_subscribe(mutations: ["createTask"])
+  onUpdateTask: Task @aws_subscribe(mutations: ["updateTask"])
+  onDeleteTask: Task @aws_subscribe(mutations: ["deleteTask"])
+}
+
+schema {
+  query: Query
+  mutation: Mutation
+  subscription: Subscription
+}
